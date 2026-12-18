@@ -1,172 +1,83 @@
-# This workflow will build and push an application to a Azure Kubernetes Service (AKS) cluster when you push your code
+# Build-only CI for contoso-air.
 #
-# This workflow assumes you have already created the target AKS cluster and have created an Azure Container Registry (ACR)
-# The ACR should be attached to the AKS cluster
-# For instructions see:
-#   - https://docs.microsoft.com/en-us/azure/aks/kubernetes-walkthrough-portal
-#   - https://docs.microsoft.com/en-us/azure/container-registry/container-registry-get-started-portal
-#   - https://learn.microsoft.com/en-us/azure/aks/cluster-container-registry-integration?tabs=azure-cli#configure-acr-integration-for-existing-aks-clusters
-#   - https://github.com/Azure/aks-create-action
+# This workflow builds the app image and pushes it to the ACR created by
+# az-infra-live (envs/dev). It does NOT deploy to AKS: deployment is owned
+# by Argo CD, which syncs the Helm chart from the private
+# phi-nguyendp/contoso-air-charts repo. To roll out a new image, bump
+# image.tag in that repo's charts/contoso-air/values.yaml to the commit
+# SHA printed in this workflow's summary.
 #
-# To configure this workflow:
-#
-# 1. Set the following secrets in your repository (instructions for getting these can be found at https://docs.microsoft.com/en-us/azure/developer/github/connect-from-azure?tabs=azure-cli%2Clinux):
-#    - AZURE_CLIENT_ID
-#    - AZURE_TENANT_ID
-#    - AZURE_SUBSCRIPTION_ID
-#
-# 2. Set the following environment variables (or replace the values below):
-#    - ACR_RESOURCE_GROUP (resource group of your ACR)
-#    - AZURE_CONTAINER_REGISTRY (name of your container registry / ACR)
-#    - CLUSTER_NAME (name of the resource to deploy to - fleet name or managed cluster name)
-#    - CLUSTER_RESOURCE_GROUP (where your cluster is deployed)
-#    - CLUSTER_RESOURCE_TYPE (type of resource to deploy to, either 'Microsoft.ContainerService/fleets' or 'Microsoft.ContainerService/managedClusters')
-#    - CONTAINER_NAME (name of the container image you would like to push up to your ACR)
-#    - DEPLOYMENT_MANIFEST_PATH (path to the manifest yaml for your deployment)
-#    - DOCKER_FILE (path to your Dockerfile)
-#    - BUILD_CONTEXT_PATH (path to the context of your Dockerfile)
-#    - NAMESPACE (namespace to deploy your application)
-# For more information on GitHub Actions for Azure, refer to https://github.com/Azure/Actions
-# For more samples to get started with GitHub Action workflows to deploy to Azure, refer to https://github.com/Azure/actions-workflow-samples
-# For more options with the actions used below please refer to https://github.com/Azure/login
+# Required GitHub secrets (Settings -> Secrets and variables -> Actions):
+#   AZURE_CLIENT_ID        client ID of the github-contoso-air managed identity
+#   AZURE_TENANT_ID        Entra tenant ID
+#   AZURE_SUBSCRIPTION_ID  Azure subscription ID
+# The identity needs a federated credential trusting this repo's main
+# branch and the AcrPush role on the ACR below. No password is stored.
 
 name: contoso-air
 
 on:
   push:
     branches: [main]
+    paths:
+      - "src/web/**"
+      - ".github/workflows/contoso-air.yml"
   workflow_dispatch:
 
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: contoso-air-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
-  ACR_RESOURCE_GROUP: aks-workshop
-  AZURE_CONTAINER_REGISTRY: myregistryazbk
-  CONTAINER_NAME: contoso-air
-  CLUSTER_NAME: myakscluster
-  CLUSTER_RESOURCE_GROUP: aks-workshop
-  CLUSTER_RESOURCE_TYPE: Microsoft.ContainerService/managedClusters
-  DEPLOYMENT_MANIFEST_PATH: ./manifests
+  ACR_NAME: acrdeveastus001
+  IMAGE_NAME: contoso-air
   DOCKER_FILE: ./src/web/Dockerfile
   BUILD_CONTEXT_PATH: ./src/web
-  NAMESPACE: dev
-  ENABLENAMESPACECREATION: false
-  AUTH_TYPE: SERVICE_PRINCIPAL
 
 jobs:
-  buildImage:
-    permissions:
-      contents: read
-      id-token: write
+  build:
+    name: Build and push image
     runs-on: ubuntu-latest
     steps:
-      # Checks out the repository this file is in
-      - uses: actions/checkout@v3
+      - name: Check out the repo
+        uses: actions/checkout@v4
 
-      # Logs in with your Azure credentials
-      - name: Azure login
-        uses: azure/login@v2.2.0
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-          auth-type: ${{ env.AUTH_TYPE }}
 
-      # Logs into ACR
-      - name: Log into ACR
+      - name: Log in to ACR
+        run: az acr login --name "${{ env.ACR_NAME }}"
+
+      - name: Build and push image
+        env:
+          IMAGE: ${{ env.ACR_NAME }}.azurecr.io/${{ env.IMAGE_NAME }}
         run: |
-          az acr login -n ${{ env.AZURE_CONTAINER_REGISTRY }}
+          docker build --platform linux/amd64 \
+            -t "${IMAGE}:${{ github.sha }}" \
+            -t "${IMAGE}:latest" \
+            -f "${{ env.DOCKER_FILE }}" \
+            "${{ env.BUILD_CONTEXT_PATH }}"
+          docker push "${IMAGE}:${{ github.sha }}"
+          docker push "${IMAGE}:latest"
 
-      # Builds and pushes an image up to your Azure Container Registry
-      - name: Build and push image to ACR
+      - name: Summary
+        env:
+          IMAGE: ${{ env.ACR_NAME }}.azurecr.io/${{ env.IMAGE_NAME }}
         run: |
-          docker build --platform linux/amd64 -t ${{ env.AZURE_CONTAINER_REGISTRY }}.azurecr.io/${{ env.CONTAINER_NAME }}:${{ github.sha }} -f ${{ env.DOCKER_FILE }} ${{ env.BUILD_CONTEXT_PATH }}
-          docker push ${{ env.AZURE_CONTAINER_REGISTRY }}.azurecr.io/${{ env.CONTAINER_NAME }}:${{ github.sha }}
-  deploy:
-    permissions:
-      actions: read
-      contents: read
-      id-token: write
-    runs-on: ubuntu-latest
-    needs: [buildImage]
-    steps:
-      # Checks out the repository this file is in
-      - uses: actions/checkout@v3
-
-      # Logs in with your Azure credentials
-      - name: Azure login
-        uses: azure/login@v2.2.0
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-          auth-type: ${{ env.AUTH_TYPE }}
-
-      # Use kubelogin to configure your kubeconfig for Azure auth
-      - name: Set up kubelogin for non-interactive login
-        uses: azure/use-kubelogin@v1
-        with:
-          kubelogin-version: 'v0.0.25'
-
-      # Retrieves your Azure Kubernetes Service cluster's kubeconfig file
-      - name: Get K8s context
-        uses: azure/aks-set-context@v4
-        with:
-          resource-group: ${{ env.CLUSTER_RESOURCE_GROUP }}
-          cluster-name: ${{ env.CLUSTER_NAME }}
-          admin: 'false'
-          use-kubelogin: 'true'
-          resource-type: ${{ env.CLUSTER_RESOURCE_TYPE }}
-
-      # Checks if the AKS cluster is private
-      - name: Is private cluster
-        if: ${{ env.CLUSTER_RESOURCE_TYPE != 'Microsoft.ContainerService/fleets' }}
-        id: isPrivate
-        run: |
-          result=$(az aks show --resource-group ${{ env.CLUSTER_RESOURCE_GROUP }} --name ${{ env.CLUSTER_NAME }} --query "apiServerAccessProfile.enablePrivateCluster")
-          echo "PRIVATE_CLUSTER=$result" >> "$GITHUB_OUTPUT"
-
-      # Create Namespace
-      - name: Create Namespace
-        if: ${{ env.ENABLENAMESPACECREATION == 'true' }}
-        run: |
-          if [ ${{ steps.isPrivate.outputs.PRIVATE_CLUSTER}} == 'true' ]; then
-            command_id=$(az aks command invoke --resource-group ${{ env.CLUSTER_RESOURCE_GROUP }} --name ${{ env.CLUSTER_NAME }} --command "kubectl get namespace ${{ env.NAMESPACE }} || kubectl create namespace ${{ env.NAMESPACE }}" --query id -o tsv)
-            result=$(az aks command result --resource-group ${{ env.CLUSTER_RESOURCE_GROUP }} --name ${{ env.CLUSTER_NAME }} --command-id $command_id)
-            echo "Command Result: $result"
-            exitCode=$(az aks command result --resource-group ${{ env.CLUSTER_RESOURCE_GROUP }} --name ${{ env.CLUSTER_NAME }} --command-id $command_id --query exitCode -o tsv)
-            if [ $exitCode -ne 0 ]; then
-              exit $exitCode
-            fi
-          else
-            kubectl get namespace ${{ env.NAMESPACE }} || kubectl create namespace ${{ env.NAMESPACE }}
-          fi
-
-      # Validate Namespace exists
-      - name: Validate Namespace Exists
-        run: |
-          if [ ${{ steps.isPrivate.outputs.PRIVATE_CLUSTER}} == 'true' ]; then
-            command_id=$(az aks command invoke --resource-group ${{ env.CLUSTER_RESOURCE_GROUP }} --name ${{ env.CLUSTER_NAME }} --command "kubectl get namespace ${{ env.NAMESPACE }}" --query id -o tsv)
-            result=$(az aks command result --resource-group ${{ env.CLUSTER_RESOURCE_GROUP }} --name ${{ env.CLUSTER_NAME }} --command-id $command_id)
-            echo "Command Result: $result"
-            exitCode=$(az aks command result --resource-group ${{ env.CLUSTER_RESOURCE_GROUP }} --name ${{ env.CLUSTER_NAME }} --command-id $command_id --query exitCode -o tsv)
-            if [ $exitCode -ne 0 ]; then
-              exit $exitCode
-            fi
-          else
-            kubectl get namespace ${{ env.NAMESPACE }}
-          fi
-
-      # Deploys application based on given manifest  file
-      - name: Deploys application
-        uses: Azure/k8s-deploy@v5
-        with:
-          action: deploy
-          manifests: ${{ env.DEPLOYMENT_MANIFEST_PATH }}
-          images: |
-            ${{ env.AZURE_CONTAINER_REGISTRY }}.azurecr.io/${{ env.CONTAINER_NAME }}:${{ github.sha }}
-          resource-group: ${{ env.CLUSTER_RESOURCE_GROUP }}
-          name: ${{ env.CLUSTER_NAME }}
-          private-cluster: ${{ steps.isPrivate.outputs.PRIVATE_CLUSTER == 'true' }}
-          namespace: ${{ env.NAMESPACE }}
-          resource-type: ${{ env.CLUSTER_RESOURCE_TYPE }}
-          annotate-namespace: ${{ env.CLUSTER_RESOURCE_TYPE != 'Microsoft.ContainerService/fleets' }}
-
+          {
+            echo "### Image pushed"
+            echo ""
+            echo "\`${IMAGE}:${{ github.sha }}\`"
+            echo ""
+            echo "To deploy it, set \`image.repository: ${IMAGE}\` and"
+            echo "\`image.tag: ${{ github.sha }}\` in the contoso-air-charts"
+            echo "repo (charts/contoso-air/values.yaml). Argo CD does the rest."
+          } >> "$GITHUB_STEP_SUMMARY"
